@@ -876,6 +876,7 @@ namespace sd {
             const auto add = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
             bytes          = add(bytes, cache_.resident_bytes(ggml_backend_get_device(backend)));
             bytes          = add(bytes, cut_cache_.resident_bytes(ggml_backend_get_device(backend)));
+            bytes          = add(bytes, persistent_bytes_);
         }
         return bytes;
     }
@@ -966,6 +967,11 @@ namespace sd {
             sd_backend_clear_buffer_cache(backend);
         }
         session.started_ = false;
+    }
+
+    void ExecutionEngine::set_persistent_bytes(ExecutionSession& session, size_t bytes) {
+        session.persistent_bytes_ = bytes;
+        sync_residency(session);
     }
 
     void ExecutionEngine::sync_residency(ExecutionSession& session) {

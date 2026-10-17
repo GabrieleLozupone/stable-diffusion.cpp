@@ -265,6 +265,12 @@ protected:
         return !execution_session_.cache().empty();
     }
 
+    // Device bytes the runner owns across graphs besides its caches (e.g. an LLM KV cache), so the
+    // residency manager accounts for them.
+    void set_persistent_buffer_bytes(size_t bytes) {
+        execution_engine_->set_persistent_bytes(execution_session_, bytes);
+    }
+
 public:
     bool runner_start();
 

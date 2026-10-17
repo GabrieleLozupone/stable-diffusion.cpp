@@ -64,6 +64,8 @@ namespace sd {
         bool executing_              = false;
         bool segmented_compute_      = false;
         bool prefetch_enabled_       = false;
+        // Buffers the runner keeps across graphs outside the workspace and caches (an LLM KV cache).
+        size_t persistent_bytes_ = 0;
 
         size_t resident_bytes(ggml_backend_t backend) const;
         uintptr_t owner_id() const { return reinterpret_cast<uintptr_t>(this); }
@@ -100,6 +102,7 @@ namespace sd {
         bool start(ExecutionSession& session);
         void end(ExecutionSession& session);
         void clear_cache(ExecutionSession& session);
+        void set_persistent_bytes(ExecutionSession& session, size_t bytes);
         void discard_graph(ExecutionSession& session);
         // Graphs, input data and output callbacks remain borrowed until execute returns.
         ComputeResult execute(ExecutionSession& session, const ComputeTask& task);
