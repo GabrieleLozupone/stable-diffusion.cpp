@@ -1,5 +1,7 @@
     {{name}}_original = image::to_f32({{name}}, channels = {{channels}})
-{% if center_crop %}
+{% if keep_size %}
+    {{name}}_pixels = {{name}}_original
+{% elif center_crop %}
     {{name}}_resized = tensor::interpolate({{name}}_original, size = [{{resize_width}}, {{resize_height}}], mode = "lanczos")
     {{name}}_pixels = tensor::crop({{name}}_resized, axes = [0, 1], start = [{{crop_x}}, {{crop_y}}], size = [{{width}}, {{height}}])
 {% else %}

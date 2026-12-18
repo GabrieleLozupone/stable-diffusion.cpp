@@ -224,6 +224,8 @@ struct SDGenerationParams {
     std::optional<int> height;
     std::optional<int> batch_count;
     std::optional<int> qwen_image_layers;
+    // ref_image_args "resize_before_vae=false": references are encoded at the size they are sent.
+    std::optional<bool> ref_images_keep_size;
     std::optional<int64_t> seed;
     std::optional<float> strength;
     std::optional<float> control_strength;

@@ -2157,9 +2157,12 @@ bool SDGenerationParams::from_json_str(
     if (j.contains("prompt_images") && !parse_prompt_images_json(j["prompt_images"].dump()))
         return false;
 
-    if ((j.contains("ref_image_args") && j["ref_image_args"] != "") ||
-        (j.contains("increase_ref_index") && j["increase_ref_index"] != false))
+    if (j.contains("ref_image_args") && j["ref_image_args"] == "resize_before_vae=false") {
+        ref_images_keep_size = true;
+    } else if ((j.contains("ref_image_args") && j["ref_image_args"] != "") ||
+               (j.contains("increase_ref_index") && j["increase_ref_index"] != false)) {
         throw std::invalid_argument("reference overrides require a DGL script");
+    }
     auto load_if_exists = [&](const char* key, auto& out) { load_json_input(j, key, out); };
 
     load_if_exists("prompt", prompt);
@@ -2680,6 +2683,7 @@ SDOptPtr SDGenerationParams::to_image_opt() {
     opt.set_int("seed", seed);
     opt.set_int("batch_count", batch_count);
     opt.set_int("qwen_image_layers", qwen_image_layers);
+    opt.set_bool("ref_images_keep_size", ref_images_keep_size);
     opt.set_image("control_image", control_image.get());
     opt.set_float("control_strength", control_strength);
     opt.set_string("control_type", control_type);

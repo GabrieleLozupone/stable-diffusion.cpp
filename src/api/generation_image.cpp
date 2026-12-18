@@ -50,13 +50,18 @@ namespace sd::api {
                 }
             }
         }
+        const bool keep_size = request.image.ref_images_keep_size && !sd_version_is_pid(version);
+        if (keep_size) {
+            width  = int(sd_tensor_dim(tensor, 1));
+            height = int(sd_tensor_dim(tensor, 2));
+        }
         const auto pixels        = name + "_pixels";
         const auto scale         = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
         const auto resize_width  = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
         const auto resize_height = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
         const auto mode          = version == VERSION_IDEOGRAM4_6 ? "bicubic" : sd_version_is_minimax_h3_image(version) ? "lanczos"
                                                                                                                         : "bilinear";
-        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(mode)}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
+        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2 && !keep_size}, {"keep_size", keep_size}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(mode)}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
         return pixels;
     }
 

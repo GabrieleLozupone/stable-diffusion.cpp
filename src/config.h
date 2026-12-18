@@ -167,6 +167,8 @@ namespace sd {
         int qwen_image_layers{};
         bool circular_x{};
         bool circular_y{};
+        // Encode reference images at their own size instead of resizing them for the model.
+        bool ref_images_keep_size{};
         enum sd_control_type_t control_type {};
 
         ImageConfig();
