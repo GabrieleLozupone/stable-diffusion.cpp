@@ -230,6 +230,53 @@ SD_API sd_status_t sd_generate_video(sd_ctx_t* ctx, const sd_vid_gen_opt_t* para
 SD_API bool sd_ctx_supports_image_generation(const sd_ctx_t* sd_ctx);
 SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
 
+// Text generation with the model's LLM text encoder (e.g. a prompt enhancer on Qwen-Image 2.1's
+// Qwen3-VL), without loading a second model.
+typedef struct {
+    const char* system_prompt;          // NULL or "": no system turn
+    const char* prompt;
+    const sd_tensor_t* const* images;  // U8 [C,W,H], shown before the prompt (<image1>, ... when several)
+    size_t image_count;
+    int image_max_pixels;    // 0: images as given, rounded to the vision patch grid
+    int max_tokens;
+    float temperature;       // <= 0: greedy
+    float top_p;             // >= 1: off
+    int top_k;               // <= 0: off
+    float presence_penalty;  // subtracted from tokens already generated; 0: off
+    int64_t seed;            // < 0: random; the seed used is returned in sd_text_gen_result_t
+} sd_text_gen_params_t;
+
+enum sd_text_finish_reason_t {
+    SD_TEXT_FINISH_STOP,       // end-of-turn token
+    SD_TEXT_FINISH_LENGTH,     // max_tokens reached
+    SD_TEXT_FINISH_CANCELLED,  // the callback returned false, or sd_cancel_generation()
+};
+
+typedef struct {
+    int64_t seed;
+    int prompt_tokens;
+    int generated_tokens;
+    enum sd_text_finish_reason_t finish_reason;
+    float prepare_s;  // LM head and memory planning
+    float image_s;    // vision encoder
+    float prefill_s;  // prompt processing up to the first token
+    float decode_s;   // the remaining tokens
+} sd_text_gen_result_t;
+
+// Receives the text in complete UTF-8 pieces as it is generated; return false to stop.
+typedef bool (*sd_text_cb_t)(const char* piece, void* data);
+
+SD_API void sd_text_gen_params_init(sd_text_gen_params_t* params);
+// Whether the context's model can generate text (its text encoder is a Qwen3-VL LLM).
+SD_API bool sd_ctx_supports_text_generation(sd_ctx_t* sd_ctx);
+// *text_out receives the whole generated text (free() it). on_piece and result may be NULL.
+SD_API sd_status_t sd_generate_text(sd_ctx_t* sd_ctx,
+                                    const sd_text_gen_params_t* params,
+                                    sd_text_cb_t on_piece,
+                                    void* data,
+                                    sd_text_gen_result_t* result,
+                                    char** text_out);
+
 // Probes model metadata lazily; returns a static string, or "Unknown" on error.
 SD_API const char* sd_get_model_version_name(const sd_ctx_t* sd_ctx);
 // Returns the frame count a video request for `frames` produces (Wan, for example, aligns

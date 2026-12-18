@@ -28,6 +28,9 @@ namespace sd::api {
     void prepare_hires_program(GenerationTemplate& request);
     void prepare_prompt_images(GenerationTemplate& request);
     void prepare_h3_references(GenerationTemplate& request, const std::string& first, const std::string& last);
+    // A program whose only resource is the model's text encoder, loaded with the options image and video
+    // programs use, so it is the same cached resource.
+    std::string text_encoder_program_source(GenerationContext& context);
 }
 
 #endif  // __SD_API_GENERATION_PROGRAM_H__

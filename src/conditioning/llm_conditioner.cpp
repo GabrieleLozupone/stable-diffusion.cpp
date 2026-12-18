@@ -28,6 +28,8 @@
 
 struct LLMEmbedder : public Conditioner {
     bool supports_prompt_formatting() const override { return true; }
+    LLM::LLMRunner* text_generation_llm() override { return llm.get(); }
+    Tokenizer* text_generation_tokenizer() override { return tokenizer.get(); }
 
     SDVersion version;
     std::shared_ptr<Tokenizer> tokenizer;

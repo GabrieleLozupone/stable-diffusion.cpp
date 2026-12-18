@@ -335,6 +335,13 @@ namespace sd::api {
         return program;
     }
 
+    std::string text_encoder_program_source(GenerationContext& context) {
+        const auto& definition = context.model.definition(context);
+        const auto components  = component_bindings(context.model.config.context, definition);
+        return "var {\n    text_path = " + literal(components.values.at("text_path")) + "\n}\n\nfn main() {\n    return load_text_encoder(text_path" +
+               components.fields.at("text_options") + ")\n}\n";
+    }
+
     GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed) {
         return generation_program(context, image, explicit_options, seed, nullptr);
     }

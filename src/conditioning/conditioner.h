@@ -19,6 +19,10 @@
 struct GGMLRunner;
 enum class SDAttentionType;
 struct WeightAdapter;
+class Tokenizer;
+namespace LLM {
+    struct LLMRunner;
+}
 
 namespace sd {
     struct TextualInversion;
@@ -135,6 +139,9 @@ public:
     virtual void set_scale_overrides(float linear_scale, float attn_scale) {}
     virtual void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) {}
     virtual void runner_end() {}
+    // The LLM and tokenizer prompts are encoded with, for text generation; null when there are none.
+    virtual LLM::LLMRunner* text_generation_llm() { return nullptr; }
+    virtual Tokenizer* text_generation_tokenizer() { return nullptr; }
 };
 
 #endif  // __SD_CONDITIONING_CONDITIONER_H__
