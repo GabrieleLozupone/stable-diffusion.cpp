@@ -61,7 +61,9 @@ namespace sd {
             return nullptr;
         std::vector<ggml_backend_t> backends{backend_};
         backends.insert(backends.end(), extra_backends_.begin(), extra_backends_.end());
-        if (!sd_backend_is_cpu(backend_)) {
+        // A runner that computes layers on the CPU brings its own CPU backend, last in the list.
+        const bool has_cpu_backend = !extra_backends_.empty() && sd_backend_is_cpu(extra_backends_.back());
+        if (!sd_backend_is_cpu(backend_) && !has_cpu_backend) {
             if (cpu_backend_ == nullptr) {
                 cpu_backend_ = sd_backend_cpu_init();
             }
@@ -72,7 +74,7 @@ namespace sd {
         }
         std::vector<ggml_backend_buffer_type_t> bufts;
         for (auto backend : backends) {
-            auto buft = backend == cpu_backend_
+            auto buft = backend != backend_ && sd_backend_is_cpu(backend)
                             ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend_))
                             : nullptr;
             bufts.push_back(buft != nullptr ? buft : ggml_backend_get_default_buffer_type(backend));
@@ -146,6 +148,7 @@ namespace sd {
         }
         if (ensure_host_memory && !ensure_host_memory(host_bytes, false))
             return AllocStatus::AllocFailed;
+        ++epoch_;
         ggml_backend_sched_reset(scheduler_);
         assign_nodes(scheduler_, graph);
         // Scheduler allocation rewrites sources. Split the execution graph only once.
@@ -361,6 +364,14 @@ namespace sd {
         return false;
     }
 
+    bool ComputeWorkspace::reactivate(uint64_t epoch) {
+        if (active_ || scheduler_ == nullptr || epoch != epoch_) {
+            return false;
+        }
+        active_ = true;
+        return true;
+    }
+
     bool ComputeWorkspace::release() {
         if (!release_scheduler()) {
             return false;
@@ -375,6 +386,7 @@ namespace sd {
         if (active_) {
             return false;
         }
+        ++epoch_;
         if (scheduler_ != nullptr) {
             const int n_backends = ggml_backend_sched_get_n_backends(scheduler_);
             for (int i = 0; i < n_backends; ++i) {

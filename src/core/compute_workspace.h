@@ -25,6 +25,8 @@ namespace sd {
         ggml_backend_sched_t scheduler_ = nullptr;
         size_t scheduler_capacity_      = 0;
         bool active_                    = false;
+        // Changes whenever the scheduler's allocation may change: every allocation and release.
+        uint64_t epoch_ = 0;
         std::vector<size_t> peak_scheduler_bytes_;
         struct CachedMeasurement {
             std::vector<uint8_t> key;
@@ -63,6 +65,9 @@ namespace sd {
         bool segment_end() noexcept;
         bool release();
         bool active() const { return active_; }
+        uint64_t epoch() const { return epoch_; }
+        // Runs the graph allocated at `epoch` again without a new allocation; false when it was replaced.
+        bool reactivate(uint64_t epoch);
         ggml_backend_sched_t scheduler() const { return scheduler_; }
         ggml_backend_t cpu_backend() const { return cpu_backend_; }
         size_t bytes(ggml_backend_t backend) const;

@@ -1551,6 +1551,9 @@ namespace LLM {
     struct LLMKVCache {
         ggml_context* ctx            = nullptr;
         ggml_backend_buffer_t buffer = nullptr;
+        // Rows of the layers computed on the CPU (LLMRunner::fit_text_generation).
+        ggml_context* host_ctx            = nullptr;
+        ggml_backend_buffer_t host_buffer = nullptr;
         std::vector<ggml_tensor*> k;  // per layer: [capacity, num_kv_heads * head_dim], F16
         std::vector<ggml_tensor*> v;
         int64_t capacity = 0;
@@ -1563,15 +1566,19 @@ namespace LLM {
         int64_t n_kv      = 0;
 
         bool active() const {
-            return buffer != nullptr;
+            return capacity > 0;
         }
 
         void release() {
-            if (buffer != nullptr) {
-                ggml_backend_buffer_free(buffer);
+            for (auto b : {buffer, host_buffer}) {
+                if (b != nullptr) {
+                    ggml_backend_buffer_free(b);
+                }
             }
-            if (ctx != nullptr) {
-                ggml_free(ctx);
+            for (auto c : {ctx, host_ctx}) {
+                if (c != nullptr) {
+                    ggml_free(c);
+                }
             }
             *this = LLMKVCache();
         }
@@ -2326,6 +2333,12 @@ namespace LLM {
         std::array<std::vector<float>, 4> pos_embed_weight_data_;
         LLMKVCache kv_cache_;
         std::vector<int32_t> kv_rows_vec_;
+        // Set by fit_text_generation(); empty: every layer on the compute backend.
+        std::vector<bool> layer_on_cpu_;
+        ggml_backend_t cpu_layers_backend_ = nullptr;
+        std::vector<ggml_tensor*> cpu_split_params_;
+        // Decode steps run one reused graph, which reads its inputs from these fixed addresses.
+        sd::Tensor<int32_t> decode_ids_ = sd::Tensor<int32_t>::from_vector({0});
 
         static bool check_window_mask_size(int64_t grid_h, int64_t grid_w) {
             // The dense float mask must fit within 256 MiB, including rectangular grids.
@@ -2583,10 +2596,105 @@ namespace LLM {
         }
 
         size_t kv_cache_device_bytes() const {
-            if (!kv_cache_.active() || ggml_backend_buffer_is_host(kv_cache_.buffer)) {
+            if (kv_cache_.buffer == nullptr || ggml_backend_buffer_is_host(kv_cache_.buffer)) {
                 return 0;
             }
             return ggml_backend_buffer_get_size(kv_cache_.buffer);
+        }
+
+        // F16 K and V rows of every layer for n_ctx tokens.
+        size_t kv_cache_bytes(int64_t n_ctx) const {
+            const int64_t row = static_cast<int64_t>(config.num_kv_heads) * config.head_dim;
+            return 2 * static_cast<size_t>(config.num_layers) * ggml_row_size(GGML_TYPE_F16, row) *
+                   static_cast<size_t>(GGML_PAD(n_ctx, LLM_KV_CACHE_PAD));
+        }
+
+        bool cpu_layers_enabled() const {
+            return !layer_on_cpu_.empty();
+        }
+
+        // When the text weights, the KV cache and the decode buffers do not fit the VRAM the runner can
+        // have (other models' weights counted as reclaimable), the LM head and the first decoder layers that
+        // fit run on the compute backend and the rest on cpu_backend, where params_backend te=cpu weights
+        // already live, instead of being copied to the GPU for every token (like llama.cpp -ngl). Their KV
+        // rows live in RAM. Call between graphs, before init_kv_cache(); undo with release_cpu_layers().
+        void fit_text_generation(ggml_backend_t cpu_backend, int64_t n_ctx) {
+            release_cpu_layers();
+            if (cpu_backend == nullptr || !sd_backend_is_cpu(cpu_backend) || sd_backend_is_cpu(runtime_backend)) {
+                return;
+            }
+            constexpr size_t decode_bytes = 512ULL * 1024ULL * 1024ULL;
+            std::map<std::string, ggml_tensor*> tensors;
+            model.get_param_tensors(tensors, "llm");
+            for (auto it = tensors.begin(); it != tensors.end();) {
+                it = it->first.compare(0, 11, "llm.visual.") == 0 ? tensors.erase(it) : std::next(it);
+            }
+            size_t text_bytes = 0;
+            for (const auto& [name, tensor] : tensors) {
+                text_bytes += ggml_nbytes(tensor);
+            }
+            const size_t kv_bytes  = kv_cache_bytes(n_ctx);
+            const size_t available = available_device_bytes();
+            if (available == 0 || text_bytes + kv_bytes + decode_bytes <= available) {
+                return;
+            }
+            if (available <= kv_bytes + decode_bytes) {
+                LOG_WARN("%s text generation: %.2f MB of VRAM available, too little to keep any layer there",
+                         get_desc().c_str(), available / (1024.0 * 1024.0));
+                return;
+            }
+            const size_t gpu_bytes = available - kv_bytes - decode_bytes;
+
+            auto layer_of = [](const std::string& name) -> int {
+                const std::string key = "llm.model.layers.";
+                return name.compare(0, key.size(), key) == 0 ? std::stoi(name.substr(key.size())) : -1;
+            };
+            std::vector<size_t> layer_bytes(config.num_layers, 0);
+            for (const auto& [name, tensor] : tensors) {
+                const int layer = layer_of(name);
+                if (layer >= 0) {
+                    layer_bytes[layer] += ggml_nbytes(tensor);
+                }
+            }
+            // The LM head is the largest matrix and runs for every token: it goes first.
+            auto head            = tensors.find("llm.lm_head.weight");
+            const size_t head_sz = head != tensors.end() ? ggml_nbytes(head->second) : 0;
+            const bool head_gpu  = head_sz > 0 && head_sz <= gpu_bytes;
+            size_t used          = head_gpu ? head_sz : 0;
+            int n_gpu            = 0;
+            layer_on_cpu_.assign(config.num_layers, true);
+            while (n_gpu < config.num_layers && used + layer_bytes[n_gpu] <= gpu_bytes) {
+                used += layer_bytes[n_gpu];
+                layer_on_cpu_[n_gpu++] = false;
+            }
+            std::unordered_map<const ggml_tensor*, ggml_backend_t> assignments;
+            for (const auto& [name, tensor] : tensors) {
+                const int layer = layer_of(name);
+                bool on_cpu     = layer >= 0 ? layer_on_cpu_[layer] : name.find("embed_tokens") != std::string::npos;
+                if (name.compare(0, 11, "llm.lm_head") == 0 || name.compare(0, 14, "llm.model.norm") == 0) {
+                    on_cpu = !head_gpu;
+                }
+                assignments[tensor] = on_cpu ? cpu_backend : runtime_backend;
+                cpu_split_params_.push_back(tensor);
+            }
+            cpu_layers_backend_ = cpu_backend;
+            enable_cpu_layer_split(cpu_backend, std::move(assignments));
+            LOG_INFO("%s text generation: %.2f MB of VRAM for %.2f MB of weights; %d of %d layers%s on %s, the rest on the CPU",
+                     get_desc().c_str(), available / (1024.0 * 1024.0), text_bytes / (1024.0 * 1024.0), n_gpu,
+                     config.num_layers, head_gpu ? " and the LM head" : "", ggml_backend_name(runtime_backend));
+        }
+
+        void release_cpu_layers() {
+            if (!cpu_layers_enabled()) {
+                return;
+            }
+            if (!disable_cpu_layer_split(cpu_split_params_)) {
+                LOG_WARN("%s could not move the text generation layers back to %s", get_desc().c_str(),
+                         ggml_backend_name(runtime_backend));
+            }
+            layer_on_cpu_.clear();
+            cpu_split_params_.clear();
+            cpu_layers_backend_ = nullptr;
         }
 
         std::string get_desc() override {
@@ -2911,25 +3019,44 @@ namespace LLM {
             }
             const int64_t capacity = GGML_PAD(n_ctx, LLM_KV_CACHE_PAD);
             const int64_t row      = static_cast<int64_t>(config.num_kv_heads) * config.head_dim;
-            kv_cache_.ctx          = ggml_init({2 * static_cast<size_t>(config.num_layers) * ggml_tensor_overhead(), nullptr, true});
+            const size_t ctx_size  = 2 * static_cast<size_t>(config.num_layers) * ggml_tensor_overhead();
+            kv_cache_.ctx          = ggml_init({ctx_size, nullptr, true});
             GGML_ASSERT(kv_cache_.ctx != nullptr);
+            int n_host = 0;
             for (int64_t i = 0; i < config.num_layers; i++) {
-                kv_cache_.k.push_back(ggml_new_tensor_2d(kv_cache_.ctx, GGML_TYPE_F16, row, capacity));
-                kv_cache_.v.push_back(ggml_new_tensor_2d(kv_cache_.ctx, GGML_TYPE_F16, row, capacity));
+                const bool host = cpu_layers_enabled() && layer_on_cpu_[i];
+                if (host && kv_cache_.host_ctx == nullptr) {
+                    kv_cache_.host_ctx = ggml_init({ctx_size, nullptr, true});
+                    GGML_ASSERT(kv_cache_.host_ctx != nullptr);
+                }
+                ggml_context* ctx = host ? kv_cache_.host_ctx : kv_cache_.ctx;
+                kv_cache_.k.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, row, capacity));
+                kv_cache_.v.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, row, capacity));
+                n_host += host;
             }
-            // Other models' weights may fill the device; reclaim room for the cache the way a graph would.
-            reserve_device_bytes(2 * static_cast<size_t>(config.num_layers) * ggml_row_size(GGML_TYPE_F16, row) * capacity);
-            kv_cache_.buffer = ggml_backend_alloc_ctx_tensors(kv_cache_.ctx, runtime_backend);
-            if (kv_cache_.buffer == nullptr) {
+            if (n_host < config.num_layers) {
+                // Other models' weights may fill the device; reclaim room for the cache the way a graph would.
+                reserve_device_bytes(2 * static_cast<size_t>(config.num_layers - n_host) * ggml_row_size(GGML_TYPE_F16, row) * capacity);
+                kv_cache_.buffer = ggml_backend_alloc_ctx_tensors(kv_cache_.ctx, runtime_backend);
+            }
+            if (n_host > 0) {
+                kv_cache_.host_buffer = ggml_backend_alloc_ctx_tensors(kv_cache_.host_ctx, cpu_layers_backend_);
+            }
+            if ((n_host < config.num_layers && kv_cache_.buffer == nullptr) || (n_host > 0 && kv_cache_.host_buffer == nullptr)) {
                 LOG_ERROR("%s failed to allocate the KV cache for %" PRId64 " tokens", get_desc().c_str(), capacity);
                 kv_cache_.release();
                 return false;
             }
             // Masked rows get zero attention weight, but 0 * NaN in uninitialized memory is still NaN.
-            ggml_backend_buffer_clear(kv_cache_.buffer, 0);
+            for (auto b : {kv_cache_.buffer, kv_cache_.host_buffer}) {
+                if (b != nullptr) {
+                    ggml_backend_buffer_clear(b, 0);
+                }
+            }
             kv_cache_.capacity = capacity;
-            LOG_DEBUG("%s KV cache: %" PRId64 " tokens, %.2f MB", get_desc().c_str(), capacity,
-                      ggml_backend_buffer_get_size(kv_cache_.buffer) / (1024.0 * 1024.0));
+            LOG_DEBUG("%s KV cache: %" PRId64 " tokens, %.2f MB on %s, %d of %d layers in RAM", get_desc().c_str(), capacity,
+                      kv_cache_device_bytes() / (1024.0 * 1024.0), ggml_backend_name(runtime_backend), n_host,
+                      static_cast<int>(config.num_layers));
             set_persistent_buffer_bytes(kv_cache_device_bytes());
             return true;
         }
@@ -2945,6 +3072,15 @@ namespace LLM {
             return kv_cache_.n_past;
         }
 
+        // Tokens input_ids stand for once each image placeholder is replaced by the image's embeddings.
+        static int64_t expanded_token_count(const sd::Tensor<int32_t>& input_ids, const ImageEmbeds& image_embeds) {
+            int64_t n_tokens = input_ids.numel();
+            for (const auto& image_embed : image_embeds) {
+                n_tokens += image_embed.second.shape()[1] - 1;
+            }
+            return n_tokens;
+        }
+
         // Appends input_ids (only the first call may contain images) to the KV cache and returns the
         // next-token logits: [vocab_size, 1]. Needs init_lm_head() and init_kv_cache(). Weights stay
         // on the compute backend between calls; call runner_end() when the generation is over.
@@ -2954,12 +3090,14 @@ namespace LLM {
                                                 const DeepStackImageEmbeds& deepstack_image_embeds = {},
                                                 const std::vector<ImageGrid>& image_grids          = {}) {
             GGML_ASSERT(model.has_lm_head());
-            if (!kv_cache_.active() || kv_cache_.n_past + input_ids.numel() > kv_cache_.capacity) {
+            const int64_t n_tokens = expanded_token_count(input_ids, image_embeds);
+            if (!kv_cache_.active() || kv_cache_.n_past + n_tokens > kv_cache_.capacity) {
                 LOG_ERROR("%s KV cache is full or not initialized", get_desc().c_str());
                 return {};
             }
-            auto get_graph = [&]() -> ggml_cgraph* {
-                return build_graph(input_ids,
+            const bool decode = input_ids.numel() == 1 && image_embeds.empty();
+            auto get_graph    = [&]() -> ggml_cgraph* {
+                return build_graph(decode ? decode_ids_ : input_ids,
                                    {},
                                    image_embeds,
                                    deepstack_image_embeds,
@@ -2970,12 +3108,34 @@ namespace LLM {
                                    true,
                                    true);
             };
-            auto logits = take_or_empty(GGMLRunner::compute(get_graph, n_threads, false));
+            sd::Tensor<float> logits;
+            if (decode) {
+                decode_ids_.data()[0] = input_ids.data()[0];
+                const int64_t n_past  = kv_cache_.n_past;
+                const int64_t n_kv    = std::min<int64_t>(GGML_PAD(n_past + 1, LLM_KV_CACHE_PAD), kv_cache_.capacity);
+                const uint64_t key    = (static_cast<uint64_t>(kv_cache_.capacity) << 32) | static_cast<uint64_t>(n_kv);
+                // The values build_graph() binds, written in place for a reused graph (same sizes, same storage).
+                if (input_pos_vec.size() == 4 || input_pos_vec.size() == 1) {
+                    for (size_t i = 0; i < input_pos_vec.size(); ++i) {
+                        input_pos_vec[i] = i < 3 ? kv_cache_.next_pos : 0;
+                    }
+                }
+                if (static_cast<int64_t>(attention_mask_vec.size()) == n_kv) {
+                    for (int64_t i = 0; i < n_kv; i++) {
+                        attention_mask_vec[i] = i <= n_past ? 0.f : -INFINITY;
+                    }
+                }
+                if (kv_rows_vec_.size() == 1) {
+                    kv_rows_vec_[0] = static_cast<int32_t>(n_past);
+                }
+                logits = take_or_empty(compute_reusable(key, get_graph, n_threads));
+            } else {
+                logits = take_or_empty(GGMLRunner::compute(get_graph, n_threads, false));
+            }
             if (!logits.empty()) {
-                const int64_t n_tokens = input_ids.numel();
                 kv_cache_.n_past += n_tokens;
                 // Section 0 of the last token; text positions only ever grow by one.
-                kv_cache_.next_pos = input_pos_vec[n_tokens - 1] + 1;
+                kv_cache_.next_pos = decode ? kv_cache_.next_pos + 1 : input_pos_vec[n_tokens - 1] + 1;
             }
             return logits;
         }
@@ -2997,7 +3157,7 @@ namespace LLM {
                       const std::function<bool(int32_t, const sd::Tensor<float>&)>& on_token = nullptr) {
             tokens.clear();
             runner_end();
-            bool ok = max_new_tokens > 0 && init_kv_cache(input_ids.numel() + max_new_tokens);
+            bool ok = max_new_tokens > 0 && init_kv_cache(expanded_token_count(input_ids, image_embeds) + max_new_tokens);
             if (ok) {
                 auto logits = compute_logits_cached(n_threads, input_ids, image_embeds, deepstack_image_embeds, image_grids);
                 while (true) {

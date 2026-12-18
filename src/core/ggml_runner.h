@@ -153,6 +153,19 @@ private:
     };
     std::optional<TokenTileHint> token_tile_hint_;
 
+    // The last graph of compute_reusable(), kept with its compute context: a call with the same key only
+    // refreshes the inputs and runs the graph's allocation again.
+    struct ReusableGraph {
+        bool valid          = false;
+        uint64_t key        = 0;
+        ggml_cgraph* graph  = nullptr;
+        ggml_tensor* output = nullptr;
+        std::vector<ggml_tensor*> weights;
+    };
+    ReusableGraph reusable_graph_;
+    bool keep_graph_         = false;
+    ggml_cgraph* last_graph_ = nullptr;
+
 protected:
     typedef std::function<ggml_cgraph*()> get_graph_cb_t;
 
@@ -275,6 +288,16 @@ protected:
     // KV cache), reclaiming other weights as a graph allocation would. False when the room cannot be made.
     bool reserve_device_bytes(size_t bytes);
 
+    // VRAM the runner can have on its compute device, counting weights and buffers that can be reclaimed.
+    size_t available_device_bytes() const;
+
+    // Layer split between the compute backend and cpu_backend with fixed placements: weights placed on
+    // cpu_backend, which holds the CPU params, are computed where they live instead of being copied.
+    void enable_cpu_layer_split(ggml_backend_t cpu_backend,
+                                std::unordered_map<const ggml_tensor*, ggml_backend_t> assignments);
+    // Back to the compute backend alone; params are the weights the split placed. Call between graphs.
+    bool disable_cpu_layer_split(const std::vector<ggml_tensor*>& params);
+
 public:
     bool runner_start();
 
@@ -389,6 +412,12 @@ public:
     void set_max_graph_vram_bytes(size_t max_vram_bytes) {
         execution_session_.set_max_backend_bytes(max_vram_bytes);
     }
+
+    // Like compute(get_graph, n_threads, false) for graphs that keep their structure between calls and
+    // only change their input data (e.g. LLM decode steps): with the same key as the previous call the
+    // graph is not built, planned or allocated again. The caller keeps the input data at the addresses the
+    // get_graph that built it bound.
+    std::optional<sd::Tensor<float>> compute_reusable(uint64_t key, get_graph_cb_t get_graph, int n_threads);
 
     void set_graph_cut_layer_split_enabled(bool enabled);
 

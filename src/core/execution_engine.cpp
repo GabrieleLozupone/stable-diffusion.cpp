@@ -51,6 +51,11 @@ namespace sd {
         bool execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights);
         bool execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
         bool is_multi_device() const { return !session_.extra_backends_.empty(); }
+        bool monolithic_ = false;
+        enum class ReuseResult { Done,
+                                 Failed,
+                                 Stale };
+        ReuseResult run_retained();
         void record_failure(AllocStatus status) {
             GGML_ASSERT(status != AllocStatus::Success);
             failure_             = status;
@@ -80,8 +85,27 @@ namespace sd {
         }
 
         ComputeResult run() {
+            if (task_.reuse_allocation && task_.graph == session_.retained_graph_) {
+                const auto reused = run_retained();
+                if (reused == ReuseResult::Done) {
+                    return {GGML_STATUS_SUCCESS, std::move(output_), {}, AllocStatus::Success};
+                }
+                if (reused == ReuseResult::Failed) {
+                    session_.retained_graph_ = nullptr;
+                    return {last_compute_status_, {}, std::move(device_memory_error_), failure_};
+                }
+            }
+            session_.retained_graph_ = nullptr;
             if (!execute_graph(task_.graph, task_.n_threads, task_.no_return, task_.read_outputs)) {
                 return {last_compute_status_, {}, std::move(device_memory_error_), failure_};
+            }
+            if (monolithic_ && task_.read_outputs == nullptr && task_.debug_tensors.empty()) {
+                session_.retained_graph_ = task_.graph;
+                session_.retained_epoch_ = session_.workspace_.epoch();
+                session_.retained_params_.clear();
+                for (const auto* param : params_tensor_set_) {
+                    session_.retained_params_.push_back({param, param->data});
+                }
             }
             return {GGML_STATUS_SUCCESS, std::move(output_), {}, AllocStatus::Success};
         }
@@ -470,6 +494,11 @@ namespace sd {
         if (session_.workspace_.cpu_backend() != nullptr) {
             sd_backend_cpu_set_n_threads(session_.workspace_.cpu_backend(), n_threads);
         }
+        for (ggml_backend_t backend : session_.extra_backends_) {
+            if (sd_backend_is_cpu(backend)) {
+                sd_backend_cpu_set_n_threads(backend, n_threads);
+            }
+        }
         auto scheduler = session_.workspace_.scheduler();
         GGML_ASSERT(scheduler != nullptr);
         ggml_backend_sched_set_eval_callback(scheduler, sd_get_backend_eval_callback(), sd_get_backend_eval_callback_data());
@@ -551,6 +580,56 @@ namespace sd {
         return true;
     }
 
+    GraphExecution::ReuseResult GraphExecution::run_retained() {
+        if (is_multi_device() || session_.layer_split_enabled_ || session_.workspace_.epoch() != session_.retained_epoch_) {
+            return ReuseResult::Stale;
+        }
+        ggml_cgraph* graph = task_.graph;
+        ggml_graph_cut::Plan plan;
+        plan.segments.emplace_back();
+        auto& segment      = plan.segments.back();
+        segment.group_name = "graph";
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            segment.internal_node_indices.push_back(i);
+        }
+        SegmentWeightPipeline weights(manager_, session_.backend_, session_.owner_id(), graph, plan, params_tensor_set_, false);
+        // Weights that stayed where they were keep the allocation valid; anything else plans again.
+        if (weights.segment_start(0, [] { return AllocStatus::Success; }) != AllocStatus::Success) {
+            weights.segment_end();
+            return ReuseResult::Stale;
+        }
+        const bool unmoved = std::all_of(session_.retained_params_.begin(), session_.retained_params_.end(),
+                                         [](const auto& entry) { return entry.first->data == entry.second; });
+        if (!unmoved || !session_.workspace_.reactivate(session_.retained_epoch_)) {
+            weights.segment_end();
+            return ReuseResult::Stale;
+        }
+        struct Cleanup {
+            GraphExecution& execution;
+            SegmentWeightPipeline& weights;
+            ~Cleanup() {
+                if (!execution.session_.workspace_.segment_end()) {
+                    execution.last_compute_status_ = GGML_STATUS_FAILED;
+                    execution.failure_             = AllocStatus::Failed;
+                }
+                weights.segment_end();
+                execution.sync_runtime_residency();
+            }
+        } cleanup{*this, weights};
+        copy_data_to_backend_tensor(graph);
+        if (!execute_segment(graph, task_.n_threads, weights)) {
+            return ReuseResult::Failed;
+        }
+        if (!task_.no_return) {
+            output_ = read_graph_tensor(task_.output, "output");
+            if (output_.empty()) {
+                last_compute_status_ = GGML_STATUS_FAILED;
+                return ReuseResult::Failed;
+            }
+        }
+        return ReuseResult::Done;
+    }
+
     bool GraphExecution::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
         if (!assign_graph_cut_layer_split_backends(graph)) {
             return false;
@@ -604,6 +683,7 @@ namespace sd {
             }
         }
         const auto& plan = segmented ? cached_plan : monolithic_plan;
+        monolithic_      = !segmented && !is_multi_device();
         SegmentProgressScope segment_progress(task_.description.c_str(), plan.segments.size(), segmented);
         const bool segments_changed = plan.segments.size() != session_.logged_segment_count_;
         if (!segment_progress.active() && segments_changed && (segmented || session_.logged_segment_count_ > 1)) {
@@ -911,6 +991,11 @@ namespace sd {
         primary_notice_logged_ = false;
     }
 
+    void ExecutionSession::set_weight_assignments(std::unordered_map<const ggml_tensor*, ggml_backend_t> assignments) {
+        weight_assignments_ = std::move(assignments);
+        node_assignments_.clear();
+    }
+
     ExecutionEngine::~ExecutionEngine() {
         for (auto& entry : sessions_) {
             end(*entry.second);
@@ -951,6 +1036,7 @@ namespace sd {
         if (!session.started_) {
             return;
         }
+        session.retained_graph_ = nullptr;
         session.workspace_.release();
         session.cache_.clear();
         session.cut_cache_.clear();
@@ -1016,6 +1102,7 @@ namespace sd {
 
     void ExecutionEngine::discard_graph(ExecutionSession& session) {
         GGML_ASSERT(!session.executing_);
+        session.retained_graph_ = nullptr;
         session.cache_.graph_end(false);
         session.cut_cache_.clear();
         session.workspace_.release();

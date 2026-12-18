@@ -47,6 +47,7 @@ void GGMLRunner::alloc_compute_ctx() {
 }
 
 void GGMLRunner::free_compute_ctx() {
+    reusable_graph_ = ReusableGraph();
     debug_tensors.clear();
     if (compute_ctx != nullptr) {
         ggml_free(compute_ctx);
@@ -176,6 +177,33 @@ bool GGMLRunner::reserve_device_bytes(size_t bytes) {
         return false;
     }
     return true;
+}
+
+size_t GGMLRunner::available_device_bytes() const {
+    auto manager = residency_manager.lock();
+    if (manager == nullptr || sd_backend_is_cpu(runtime_backend)) {
+        return 0;
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(runtime_backend), &free_bytes, &total_bytes);
+    size_t available  = manager->residency().available_vram_for_fit(runtime_backend, free_bytes, total_bytes);
+    const size_t limit = execution_session_.max_backend_bytes();
+    return limit > 0 ? std::min(available, limit) : available;
+}
+
+void GGMLRunner::enable_cpu_layer_split(ggml_backend_t cpu_backend,
+                                        std::unordered_map<const ggml_tensor*, ggml_backend_t> assignments) {
+    GGML_ASSERT(cpu_backend != nullptr && sd_backend_is_cpu(cpu_backend) && !sd_backend_is_cpu(runtime_backend));
+    execution_session_.set_runtime_backends({cpu_backend});
+    execution_session_.set_layer_split_enabled(true);
+    execution_session_.set_weight_assignments(std::move(assignments));
+}
+
+bool GGMLRunner::disable_cpu_layer_split(const std::vector<ggml_tensor*>& params) {
+    execution_session_.set_layer_split_enabled(false);
+    execution_session_.set_runtime_backends({});
+    auto manager = residency_manager.lock();
+    return manager == nullptr || manager->residency().assign_compute_backend(params, runtime_backend);
 }
 
 bool GGMLRunner::runner_start() {
@@ -368,7 +396,9 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
             if (!success) {
                 runner.execution_engine_->discard_graph(runner.execution_session_);
             }
-            runner.free_compute_ctx();
+            if (!success || !runner.keep_graph_) {
+                runner.free_compute_ctx();
+            }
             runner.graph_active_ = false;
         }
     } graph_guard{*this, success};
@@ -378,6 +408,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         if (!prepare_compute_graph(get_graph, &graph)) {
             return std::nullopt;
         }
+        last_graph_              = graph;
         params_tensor_set_dirty_ = true;
         rebuild_params_tensor_set();
         sd::ComputeTask task;
@@ -406,6 +437,48 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         LOG_ERROR("%s graph submission failed: %s", get_desc().c_str(), error.what());
     }
     return std::nullopt;
+}
+
+std::optional<sd::Tensor<float>> GGMLRunner::compute_reusable(uint64_t key, get_graph_cb_t get_graph, int n_threads) {
+    auto& reuse = reusable_graph_;
+    if (reuse.valid && reuse.key == key && compute_ctx != nullptr && !graph_active_ && runner_started()) {
+        last_compute_status_  = GGML_STATUS_FAILED;
+        last_compute_failure_ = sd::AllocStatus::Failed;
+        clear_device_memory_error();
+        sd::ComputeTask task;
+        task.description      = get_desc();
+        task.graph            = reuse.graph;
+        task.output           = reuse.output;
+        task.weights          = reuse.weights;
+        task.inputs           = backend_tensor_data_map;
+        task.n_threads        = n_threads;
+        task.reuse_allocation = true;
+        graph_active_         = true;
+        auto result           = execution_engine_->execute(execution_session_, task);
+        graph_active_         = false;
+        last_compute_status_  = result.status;
+        last_compute_failure_ = result.failure;
+        device_memory_error_  = std::move(result.device_memory_error);
+        if (result.status == GGML_STATUS_SUCCESS) {
+            return std::move(result.output);
+        }
+        free_compute_ctx();
+        return std::nullopt;
+    }
+
+    keep_graph_ = true;
+    auto output = compute(get_graph, n_threads, false);
+    keep_graph_ = false;
+    if (output.has_value() && compute_ctx != nullptr) {
+        reuse.valid   = true;
+        reuse.key     = key;
+        reuse.graph   = last_graph_;
+        reuse.output  = ggml_get_tensor(compute_ctx, final_result_name.c_str());
+        reuse.weights = collect_used_param_tensors(last_graph_);
+    } else {
+        free_compute_ctx();
+    }
+    return output;
 }
 
 void GGMLRunner::set_graph_cut_layer_split_enabled(bool enabled) {

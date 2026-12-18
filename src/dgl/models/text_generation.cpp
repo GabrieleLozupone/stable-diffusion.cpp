@@ -222,6 +222,13 @@ namespace sd::dgl::models {
             }
             return true;
         };
+        // After the vision tower, which keeps running on the compute backend alone.
+        struct CpuLayersScope {
+            LLM::LLMRunner* llm;
+            ~CpuLayersScope() { llm->release_cpu_layers(); }
+        } cpu_layers{llm};
+        llm->runner_end();
+        llm->fit_text_generation(runtime_.params_backend_for(), n_ctx);
         std::vector<int32_t> tokens;
         const bool ok = llm->generate(n_threads, sd::Tensor<int32_t>::from_vector(ids), image_embeds, deepstack, grids,
                                       request.max_tokens, stop_tokens, tokens, &sampler, on_token);

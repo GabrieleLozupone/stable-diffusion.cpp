@@ -31,6 +31,9 @@ namespace sd {
         // The caller retries capacity failures with less work, so they are not logged as errors.
         bool capacity_failure_recoverable = false;
         std::function<bool()> read_outputs;
+        // The graph is the session's last one, unchanged but for its input data: run its allocation again
+        // when nothing moved since, instead of planning and allocating it anew.
+        bool reuse_allocation = false;
     };
 
     struct ComputeResult {
@@ -66,6 +69,10 @@ namespace sd {
         bool prefetch_enabled_       = false;
         // Buffers the runner keeps across graphs outside the workspace and caches (an LLM KV cache).
         size_t persistent_bytes_ = 0;
+        // The last graph that ran in one piece on one device, for ComputeTask::reuse_allocation.
+        const ggml_cgraph* retained_graph_ = nullptr;
+        uint64_t retained_epoch_           = 0;
+        std::vector<std::pair<const ggml_tensor*, const void*>> retained_params_;
 
         size_t resident_bytes(ggml_backend_t backend) const;
         uintptr_t owner_id() const { return reinterpret_cast<uintptr_t>(this); }
@@ -85,6 +92,8 @@ namespace sd {
         void set_layer_split_enabled(bool enabled);
         void set_backend_limits(const std::vector<size_t>& limits);
         void set_runtime_backends(const std::vector<ggml_backend_t>& backends);
+        // Placements the layer split reuses instead of planning its own, when they cover every weight of a graph.
+        void set_weight_assignments(std::unordered_map<const ggml_tensor*, ggml_backend_t> assignments);
     };
 
     class ExecutionEngine final : public weights::RuntimeMemory {
