@@ -391,6 +391,8 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["upscalers"]              = available_upscalers;
     result["preview_modes"]          = make_preview_modes_json();
     result["text_generation"]        = sd_ctx_supports_text_generation(runtime.sd_ctx);
+    // Kokon's engine API: apps check it after start and refuse an engine with another one.
+    result["kokon_api"] = 14;
     return result;
 }
 
