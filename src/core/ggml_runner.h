@@ -271,6 +271,10 @@ protected:
         execution_engine_->set_persistent_bytes(execution_session_, bytes);
     }
 
+    // Makes room on the compute device for a buffer the runner allocates outside its graphs (e.g. an LLM
+    // KV cache), reclaiming other weights as a graph allocation would. False when the room cannot be made.
+    bool reserve_device_bytes(size_t bytes);
+
 public:
     bool runner_start();
 

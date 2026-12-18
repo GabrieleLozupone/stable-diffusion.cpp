@@ -6,6 +6,7 @@
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
 #include "core/ggml_tensor_utils.h"
+#include "weights/residency.h"
 
 using namespace sd;
 
@@ -155,6 +156,25 @@ bool GGMLRunner::prepare_compute_graph(get_graph_cb_t get_graph,
     }
 
     *gf_out = gf;
+    return true;
+}
+
+bool GGMLRunner::reserve_device_bytes(size_t bytes) {
+    auto manager = residency_manager.lock();
+    if (manager == nullptr || bytes == 0 || sd_backend_is_cpu(runtime_backend)) {
+        return true;
+    }
+    DeviceMemoryRequest request;
+    request.compute_backend          = runtime_backend;
+    request.pending_allocation_bytes = bytes;
+    request.max_backend_bytes        = execution_session_.max_backend_bytes();
+    std::string error;
+    const auto status = manager->residency().reserve_compute_backend_capacity(request, {}, {}, {}, &error);
+    if (status != sd::AllocStatus::Success) {
+        LOG_WARN("%s could not make room for %.2f MB on %s%s%s", get_desc().c_str(), bytes / (1024.0 * 1024.0),
+                 ggml_backend_name(runtime_backend), error.empty() ? "" : ": ", error.c_str());
+        return false;
+    }
     return true;
 }
 

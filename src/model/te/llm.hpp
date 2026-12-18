@@ -31,6 +31,7 @@
 #include "model/common/rope.hpp"
 #include "model_loader.h"
 #include "model_manager.h"
+#include "runtime/text_sampler.h"
 #include "tokenizers/bpe_tokenizer.h"
 #include "tokenizers/gemma_tokenizer.h"
 #include "tokenizers/mistral_tokenizer.h"
@@ -2916,6 +2917,8 @@ namespace LLM {
                 kv_cache_.k.push_back(ggml_new_tensor_2d(kv_cache_.ctx, GGML_TYPE_F16, row, capacity));
                 kv_cache_.v.push_back(ggml_new_tensor_2d(kv_cache_.ctx, GGML_TYPE_F16, row, capacity));
             }
+            // Other models' weights may fill the device; reclaim room for the cache the way a graph would.
+            reserve_device_bytes(2 * static_cast<size_t>(config.num_layers) * ggml_row_size(GGML_TYPE_F16, row) * capacity);
             kv_cache_.buffer = ggml_backend_alloc_ctx_tensors(kv_cache_.ctx, runtime_backend);
             if (kv_cache_.buffer == nullptr) {
                 LOG_ERROR("%s failed to allocate the KV cache for %" PRId64 " tokens", get_desc().c_str(), capacity);
@@ -2977,18 +2980,23 @@ namespace LLM {
             return logits;
         }
 
-        // Greedy decoding. Every generated token, stop token included, is passed to on_token with its
-        // logits; on_token returns false to stop early. Releases the KV cache and the runner at the end.
-        bool generate_greedy(const int n_threads,
-                             const sd::Tensor<int32_t>& input_ids,
-                             const ImageEmbeds& image_embeds,
-                             const DeepStackImageEmbeds& deepstack_image_embeds,
-                             const std::vector<ImageGrid>& image_grids,
-                             int max_new_tokens,
-                             const std::set<int32_t>& stop_tokens,
-                             std::vector<int32_t>& tokens,
-                             const std::function<bool(int32_t, const sd::Tensor<float>&)>& on_token = nullptr) {
+        // Autoregressive decoding; sampler == nullptr is greedy. Every generated token, stop token included,
+        // is passed to on_token with its logits; on_token returns false to stop early. Releases the KV cache
+        // and the runner at the end. Image embeddings are computed before, so the runner is ended first:
+        // that releases the vision tower's staged weights and compute buffer, which would otherwise take
+        // VRAM from the text weights while decoding.
+        bool generate(const int n_threads,
+                      const sd::Tensor<int32_t>& input_ids,
+                      const ImageEmbeds& image_embeds,
+                      const DeepStackImageEmbeds& deepstack_image_embeds,
+                      const std::vector<ImageGrid>& image_grids,
+                      int max_new_tokens,
+                      const std::set<int32_t>& stop_tokens,
+                      std::vector<int32_t>& tokens,
+                      sd::text::Sampler* sampler                                             = nullptr,
+                      const std::function<bool(int32_t, const sd::Tensor<float>&)>& on_token = nullptr) {
             tokens.clear();
+            runner_end();
             bool ok = max_new_tokens > 0 && init_kv_cache(input_ids.numel() + max_new_tokens);
             if (ok) {
                 auto logits = compute_logits_cached(n_threads, input_ids, image_embeds, deepstack_image_embeds, image_grids);
@@ -2998,7 +3006,9 @@ namespace LLM {
                         break;
                     }
                     const float* data = logits.data();
-                    const auto token  = static_cast<int32_t>(std::max_element(data, data + logits.numel()) - data);
+                    const auto token  = sampler != nullptr
+                                            ? sampler->sample(data, logits.numel())
+                                            : static_cast<int32_t>(std::max_element(data, data + logits.numel()) - data);
                     tokens.push_back(token);
                     if ((on_token && !on_token(token, logits)) || stop_tokens.count(token) ||
                         static_cast<int>(tokens.size()) >= max_new_tokens) {
